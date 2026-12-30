@@ -47,6 +47,8 @@ write_source() {
 static volatile sig_atomic_t gRunning = 1;
 static CGFloat gEdgeMargin = 3.0;
 static NSTimeInterval gLastRecoverTime = 0;
+static BOOL gDebug = NO;
+static uint64_t gTickCount = 0;
 
 static void handleSignal(int sig) {
     (void)sig;
@@ -94,6 +96,7 @@ static void logMessage(NSString *msg) {
     NSTimeInterval _lastPrefsCheck;
     NSTimeInterval _lastEscapeCheck;
     dispatch_source_t _timer;
+    BOOL _timerConfigured;
     BOOL _fastMode;
 }
 - (void)start;
@@ -122,6 +125,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         _dockAutohide = NO;
         _lastPrefsCheck = 0;
         _lastEscapeCheck = 0;
+        _timerConfigured = NO;
         _fastMode = NO;
     }
     return self;
@@ -166,6 +170,7 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         return;
     }
     _lastEscapeCheck = now;
+    _mainDisplayID = CGMainDisplayID();
 
     BOOL mainHasDock = NO;
     BOOL secondaryHasDock = NO;
@@ -201,12 +206,16 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 }
 
 - (void)updateTimerIntervalFast:(BOOL)fast {
-    if (_fastMode == fast && _timer != nil) {
+    if (_timer == nil) {
         return;
     }
+    if (_timerConfigured && _fastMode == fast) {
+        return;
+    }
+    _timerConfigured = YES;
     _fastMode = fast;
-    uint64_t intervalMs = fast ? 12 : 55;
-    uint64_t leewayMs = fast ? 3 : 15;
+    uint64_t intervalMs = fast ? 8 : 45;
+    uint64_t leewayMs = fast ? 2 : 12;
     dispatch_source_set_timer(
         _timer,
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(intervalMs * NSEC_PER_MSEC)),
@@ -217,6 +226,10 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
 
 - (void)tick {
     if (!gRunning) return;
+    gTickCount++;
+    if (gDebug && gTickCount == 1) {
+        logMessage(@"调试: 定时器首次触发正常");
+    }
 
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     [self refreshPrefsIfNeeded:now];
@@ -254,12 +267,15 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
             CGFloat bottomY = CGRectGetMaxY(b);
             CGFloat distFromBottom = bottomY - loc.y;
 
-            if (distFromBottom <= 48.0 && ![self hasDisplayBelowX:loc.x bottomY:bottomY excludingIndex:i]) {
+            if (distFromBottom <= 80.0 && ![self hasDisplayBelowX:loc.x bottomY:bottomY excludingIndex:i]) {
                 nearSecondaryBottom = YES;
                 if (distFromBottom <= gEdgeMargin) {
                     CGPoint safePoint = CGPointMake(loc.x, bottomY - (gEdgeMargin + 1.0));
                     CGWarpMouseCursorPosition(safePoint);
                     CGAssociateMouseAndMouseCursorPosition(true);
+                    if (gDebug) {
+                        logMessage([NSString stringWithFormat:@"调试: 拦截副屏底边光标 (%.1f, %.1f) -> (%.1f, %.1f)", loc.x, loc.y, safePoint.x, safePoint.y]);
+                    }
                 }
             }
             break;
@@ -284,6 +300,17 @@ static void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSu
         (void)note;
         [self refreshDisplays];
         [self recoverDockIfEscaped:[NSDate timeIntervalSinceReferenceDate]];
+    }];
+
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserverForName:NSWorkspaceDidWakeNotification
+                                                                    object:nil
+                                                                     queue:[NSOperationQueue mainQueue]
+                                                                usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self refreshDisplays];
+            [self recoverDockIfEscaped:[NSDate timeIntervalSinceReferenceDate]];
+        });
     }];
 
     logMessage([NSString stringWithFormat:@"PinDock 已启动（检测到 %u 块显示器，主屏 ID=%u，底边保护距离=%.0fpx）",
@@ -333,6 +360,8 @@ int main(int argc, const char *argv[]) {
                 [NSApplication sharedApplication];
                 printStatusOnly();
                 return 0;
+            } else if (strcmp(argv[i], "--debug") == 0) {
+                gDebug = YES;
             } else if (strcmp(argv[i], "--margin") == 0 && i + 1 < argc) {
                 double m = atof(argv[++i]);
                 if (m >= 1.0 && m <= 20.0) {
